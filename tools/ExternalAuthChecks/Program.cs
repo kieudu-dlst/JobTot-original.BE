@@ -13,7 +13,29 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.FileProviders;
 
+if (args.Contains("--ai-lookup-only")) { await AiLookupChecks.Run(); return; }
+if (args.Contains("--ai-lookup-sql-read")) { await AiLookupChecks.SqlRead(); return; }
 const string origin = "http://127.0.0.1:5199";
+if (args.Contains("--ai-history-sql-read")) { await AiHistoryChecks.SqlRead(); return; }
+if (args.Contains("--ai-history-only")) { await AiHistoryChecks.Run(); return; }
+if (args.Contains("--database-reads")) { await DatabaseReadChecks.Run(); return; }
+if (args.Contains("--cancellation-only"))
+{
+    var count = 0;
+    await CancellationChecks.Run((ok, name) => { if (!ok) throw new Exception(name); count++; Console.WriteLine("PASS " + name); });
+    Console.WriteLine($"PASS {count} cancellation checks; no external database or network");
+    return;
+}
+if (args.Contains("--gemini-live-image")) { await GeminiChecks.Live(args[Array.IndexOf(args, "--gemini-live-image") + 1]); return; }
+if (args.Contains("--gemini-live")) { await GeminiChecks.Live(); return; }
+if (args.Contains("--gemini-only")) { await GeminiChecks.Run(); return; }
+if (args.Contains("--protocol-only"))
+{
+    var count = 0;
+    await ProtocolChecks.Run((ok, name) => { if (!ok) throw new Exception(name); count++; Console.WriteLine("PASS " + name); });
+    Console.WriteLine($"PASS {count} protocol checks; fake HTTP only, no database or provider requests");
+    return;
+}
 var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../.."));
 // Run from repository root, or pass --root <workspace> when using a custom output directory.
 var rootArg = Array.IndexOf(args, "--root");
@@ -25,7 +47,13 @@ builder.Logging.ClearProviders();
 builder.WebHost.UseUrls(origin);
 builder.Configuration["ExternalAuth:ApiOrigin"] = origin;
 builder.Configuration["ExternalAuth:WebOrigin"] = origin;
-builder.Services.AddControllers().AddApplicationPart(typeof(ExternalAuthController).Assembly);
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<JobTot.Application.Execution.ICurrentActor, CurrentActor>();
+builder.Services.AddApplication();
+builder.Services.AddSingleton<ChatSockets>();
+builder.Services.AddSingleton<JobTot.Application.Features.IChatEvents>(sp => sp.GetRequiredService<ChatSockets>());
+builder.Services.AddInfrastructureAdapters();
+builder.Services.AddControllers(options => options.Filters.Add<RequestCancellationFilter>()).AddApplicationPart(typeof(ExternalAuthController).Assembly);
 builder.Services.AddDbContext<RecruitmentDbContext>(options => options.UseInMemoryDatabase("external-auth-checks"));
 builder.Services.AddSingleton<IAccountPasswordHasher, AccountPasswordHasher>();
 builder.Services.AddScoped<ICandidateAuthRepository, CandidateAuthRepository>();
@@ -34,6 +62,7 @@ builder.Services.AddScoped<CandidateAuthService>();
 builder.Services.AddScoped<EmployerAuthService>();
 builder.Services.AddCandidateAuthentication(builder.Configuration, true);
 builder.Services.AddEmployerAuthentication();
+builder.Services.AddAdminAuthentication();
 builder.Services.AddScoped<ExternalAuthService>();
 builder.Services.AddSingleton<IExternalIdentityClient, FakeIdentityClient>();
 builder.Services.AddScoped<AccountEmailSecurity>();
@@ -46,6 +75,7 @@ builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(output, "keys")));
 await using var app = builder.Build();
+app.UseWebSockets();
 app.UseExceptionHandler();
 // Keep the existing auth rate limiter out of this fixture host: the scenario suite
 // intentionally exceeds ten requests/minute. Production still enables its named policy.
@@ -89,6 +119,13 @@ void Check(bool value, string name)
         throw new InvalidOperationException(name);
     checks.Add(name);
     Console.WriteLine($"PASS {name}");
+}
+if (args.Contains("--architecture-only"))
+{
+    await ArchitectureChecks.Run(app.Services, origin, Check);
+    Console.WriteLine($"PASS {checks.Count} architecture checks");
+    await app.StopAsync();
+    return;
 }
 using var handler = new HttpClientHandler { AllowAutoRedirect = false, CookieContainer = new CookieContainer() };
 using var client = new HttpClient(handler) { BaseAddress = new Uri(origin) };
@@ -180,7 +217,7 @@ using (var scope = app.Services.CreateScope())
 {
     var security = scope.ServiceProvider.GetRequiredService<AccountEmailSecurity>();
     var challenge = await security.RequestVerification("added@checks.example", "Candidate", default);
-    var proof = await security.Verify(challenge, "added@checks.example", "Candidate", app.Services.GetRequiredService<TestMail>().Codes["added@checks.example"], default);
+    var proof = await security.Verify(challenge.ChallengeId!.Value, "added@checks.example", "Candidate", app.Services.GetRequiredService<TestMail>().Codes["added@checks.example"], default);
     await Json(await client.PostAsJsonAsync($"/api/candidate/auth/external/flows/{missing.Id}/register", Registration("added@checks.example", proof.Token)));
 }
 var cancel = await Start("candidate", "google", "login", "unused", "access_denied");
@@ -189,6 +226,17 @@ Check(canceled.GetProperty("error").GetString()!.Contains("hủy"), "cancellatio
 var failed = await Start("candidate", "google", "login", "provider-error");
 var failure = await Json(await client.GetAsync($"/api/candidate/auth/external/flows/{failed.Id}"));
 Check(failure.GetProperty("stage").GetString() == "failed", "provider validation failure creates no session");
+foreach (var role in new[] { "candidate", "employer" })
+foreach (var fault in new[] { "provider-timeout", "provider-unavailable" })
+{
+    var flow = await Start(role, "google", "login", fault);
+    var failedFlow = await Json(await client.GetAsync($"/api/{role}/auth/external/flows/{flow.Id}"));
+    var message = failedFlow.GetProperty("error").GetString()!;
+    Check(failedFlow.GetProperty("stage").GetString() == "failed" && !failedFlow.GetProperty("linked").GetBoolean()
+        && message.Contains(fault == "provider-timeout" ? "quá lâu" : "Không thể kết nối") && !message.Contains("sensitive"),
+        role + " " + fault + ": callback returns failed flow with a safe actionable error");
+    await Json(await client.PostAsJsonAsync($"/api/{role}/auth/external/flows/{flow.Id}/session", new { }), 400);
+}
 var switched = await Start("candidate", "google", "login", "google-backend");
 await Json(await client.GetAsync($"/api/employer/auth/external/flows/{switched.Id}"), 403);
 using (var attacker = new HttpClient { BaseAddress = new Uri(origin) })
@@ -263,6 +311,17 @@ foreach (var provider in new[] { "Facebook", "LinkedIn" })
     legacyNumber++;
     var email = $"legacy.{role}.{provider.ToLowerInvariant()}@checks.example";
     var requested = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/email/request", new { email }));
+    var cooldownResponse = await client.PostAsJsonAsync($"/api/{role}/auth/email/request", new { email });
+    var cooldown = await Json(cooldownResponse, 429);
+    Check(cooldown.GetProperty("retryAfterSeconds").GetInt32() is > 0 and <= 60 &&
+        cooldownResponse.Headers.RetryAfter?.Delta?.TotalSeconds > 0,
+        $"{role}: OTP resend reports the remaining cooldown and Retry-After header");
+    using (var scope = app.Services.CreateScope())
+    {
+        var security = scope.ServiceProvider.GetRequiredService<AccountEmailSecurity>();
+        var limited = await security.RequestVerification(email, role == "candidate" ? "Candidate" : "Employer", default);
+        Check(limited.RateLimited && limited.ChallengeId is null, $"{role}: OTP cooldown returns without throwing or issuing another code");
+    }
     var verified = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/email/verify", new
     {
         email,
@@ -289,6 +348,26 @@ foreach (var provider in new[] { "Facebook", "LinkedIn" })
     var profileId = registered.GetProperty("account").GetProperty(profileKey).GetGuid();
     var passwordLogin = new { email, emailOrPhone = email, password = "Password123!" };
     await Json(await client.PostAsJsonAsync($"/api/{role}/auth/login", passwordLogin));
+    var retryFlow = await Start(role, "google", "login", $"legacy-{role}-{provider.ToLowerInvariant()}");
+    using (var scope = app.Services.CreateScope())
+    {
+        var service = scope.ServiceProvider.GetRequiredService<ExternalAuthService>();
+        var rejected = await service.ConfirmLink(role, retryFlow.Id, retryFlow.Cookie,
+            new ExternalLinkRequest { Identity = email, Password = "wrong", ConfirmLink = true }, default);
+        Check(rejected.Session is null && rejected.ChangeToken is null,
+            $"{role}: wrong linking password returns a failure without throwing");
+    }
+    var wrongPassword = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/external/flows/{retryFlow.Id}/link",
+        new { identity = email, password = "wrong", confirmLink = true }), 401);
+    Check(wrongPassword.GetProperty("detail").GetString()!.Contains("không đúng") &&
+        !wrongPassword.TryGetProperty("accessToken", out _), $"{role}: wrong linking password returns a readable error without a session");
+    var pendingLink = await Json(await client.GetAsync($"/api/{role}/auth/external/flows/{retryFlow.Id}"));
+    Check(pendingLink.GetProperty("stage").GetString() == "ready" && !pendingLink.GetProperty("linked").GetBoolean(),
+        $"{role}: wrong password leaves the Google flow ready and unlinked");
+    var retriedSession = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/external/flows/{retryFlow.Id}/link",
+        new { identity = email, password = "Password123!", confirmLink = true }));
+    Check(retriedSession.GetProperty("account").GetProperty("id").GetGuid() == accountId,
+        $"{role}: correct password completes the same Google linking flow after a failed attempt");
     var browserSecret = ExternalAuthService.NewSecret();
     var legacyFlow = new ExternalAuthFlow
     {
@@ -317,6 +396,9 @@ foreach (var provider in new[] { "Facebook", "LinkedIn" })
     await Json(await client.PostAsJsonAsync($"/api/{role}/auth/external/flows/{legacyFlow.Id}/register", Registration(email, employer: role == "employer")), 400);
     await Json(await client.PostAsJsonAsync($"/api/{role}/auth/external/flows/{legacyFlow.Id}/session", new { }), 400);
     await Json(await client.PostAsJsonAsync($"/api/{role}/auth/forgot-password", new { email }));
+    var recoveryCooldown = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/forgot-password", new { email }), 429);
+    Check(recoveryCooldown.GetProperty("retryAfterSeconds").GetInt32() is > 0 and <= 60,
+        $"{role}: temporary-password cooldown reports remaining seconds");
     var temporaryPassword = app.Services.GetRequiredService<TestMail>().TemporaryPasswords[email];
     var change = await Json(await client.PostAsJsonAsync($"/api/{role}/auth/login", new
     {
@@ -347,6 +429,21 @@ foreach (var provider in new[] { "Facebook", "LinkedIn" })
             $"{role} legacy {provider}: original provider link preserved");
     }
 }
+var otpPreview = AccountEmailTemplates.Verification("659264");
+var passwordPreview = AccountEmailTemplates.TemporaryPassword("A1B2C3D4E5F60718293A4B5Ca!");
+Check(otpPreview.Text.Contains("659264") && otpPreview.Html.Contains("659264") &&
+    WebUtility.HtmlDecode(otpPreview.Html).Contains("1 phút"), "OTP email HTML and plain-text versions preserve the code and one-minute expiry");
+Check(passwordPreview.Text.Contains("A1B2C3D4E5F60718293A4B5Ca!") &&
+    passwordPreview.Html.Contains("A1B2C3D4E5F60718293A4B5Ca!") &&
+    WebUtility.HtmlDecode(passwordPreview.Html).Contains("10 phút"), "temporary-password email preserves the password and ten-minute expiry");
+var escapedPreview = AccountEmailTemplates.Verification("<script>alert('test')</script>");
+Check(!escapedPreview.Html.Contains("<script>") && escapedPreview.Html.Contains("&lt;script&gt;"),
+    "email templates escape dynamic HTML content");
+var emailPreviews = Path.Combine(root, ".artifacts/email-previews");
+Directory.CreateDirectory(emailPreviews);
+await File.WriteAllTextAsync(Path.Combine(emailPreviews, "otp.html"), otpPreview.Html);
+await File.WriteAllTextAsync(Path.Combine(emailPreviews, "temporary-password.html"), passwordPreview.Html);
+await ArchitectureChecks.Run(app.Services, origin, Check);
 await ProtocolChecks.Run(Check);
 await File.WriteAllTextAsync(Path.Combine(output, "backend-result.json"), JsonSerializer.Serialize(new { passed = true, checks, database = "isolated InMemory; no real account or database modified", providers = "fixtures, not live accounts" }, new JsonSerializerOptions { WriteIndented = true }));
 Console.WriteLine($"PASS {checks.Count} backend/protocol checks");
@@ -356,13 +453,16 @@ public sealed class FakeIdentityClient : IExternalIdentityClient
 {
     public ExternalProvider Provider(string provider, string role)
     {
-        var name = ExternalIdentityClient.AllowedProvider(provider, role);
+        var name = ExternalAuthPolicy.AllowedProvider(provider, role);
         return new(name, "checks", "checks", $"http://127.0.0.1:5199/checks/authorize/{provider}", "", "", "", "checks");
     }
     public Task<ExternalIdentity> Exchange(ExternalProvider provider, string code, string callback, string verifier, string nonce, CancellationToken ct)
     {
         if (code == "provider-error")
-            throw new Microsoft.IdentityModel.Tokens.SecurityTokenException("provider failure");
+            throw new ExternalIdentityException("provider failure", new Exception("fixture"));
+        if (code is "provider-timeout" or "provider-unavailable")
+            throw new ExternalIdentityException("sensitive fixture detail", new Exception("sensitive fixture detail"),
+                code == "provider-timeout" ? ExternalIdentityFailure.Timeout : ExternalIdentityFailure.Unavailable);
         var email = code == "missing" ? null : code.StartsWith("duplicate", StringComparison.Ordinal) ? "duplicate@checks.example" : code.Replace("-alias", "").Replace('-', '.') + "@checks.example";
         return Task.FromResult(new ExternalIdentity(code, email, code == "missing" ? null : "Người dùng thử nghiệm", true));
     }
@@ -371,10 +471,10 @@ public sealed class TestMail : IAccountEmailSender, IRecoveryEmailSender
 {
     public System.Collections.Concurrent.ConcurrentDictionary<string, string> Codes { get; } = new();
     public System.Collections.Concurrent.ConcurrentDictionary<string, string> TemporaryPasswords { get; } = new();
-    public Task SendAsync(string email, string subject, string body, CancellationToken ct)
+    public Task SendAsync(string email, string subject, AccountEmailContent body, CancellationToken ct)
     {
-        Codes[email] = Regex.Match(body, @"\b\d{6}\b").Value;
-        var temporary = Regex.Match(body, @"Mật khẩu tạm của bạn: ([A-F0-9]{24}a!)");
+        Codes[email] = Regex.Match(body.Text, @"\b\d{6}\b").Value;
+        var temporary = Regex.Match(body.Text, @"Mật khẩu tạm của bạn: ([A-F0-9]{24}a!)");
         if (temporary.Success)
             TemporaryPasswords[email] = temporary.Groups[1].Value;
         return Task.CompletedTask;
