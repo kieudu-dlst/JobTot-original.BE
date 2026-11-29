@@ -1058,6 +1058,7 @@ DateOnly to,
                                 f.Score,
                                 f.Decision,
                                 f.Comment,
+                                isOwn = f.RecruiterId == m.Id,
                                 reviewer = f.Recruiter.Account.FullName,
                             }),
                     })
