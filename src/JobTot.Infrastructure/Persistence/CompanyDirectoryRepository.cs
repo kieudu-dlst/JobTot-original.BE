@@ -73,9 +73,15 @@ public sealed class CompanyDirectoryRepository(RecruitmentDbContext db)
                     .ThenBy(x => x.Company.Name)
                     .ThenBy(x => x.Company.Id),
             };
-            var items = await ordered
+            // Keep company descriptions out of the ranking sort and its memory grant.
+            var pageIds = await ordered
                 .Skip((search.Page - 1) * search.PageSize)
                 .Take(search.PageSize)
+                .Select(x => x.Company.Id)
+                .ToListAsync(ct);
+            if (pageIds.Count == 0)
+                return new([], total, search.Page, search.PageSize);
+            var details = await ranked.Where(x => pageIds.Contains(x.Company.Id))
                 .Select(x => new CompanyListingDto(
                     x.Company.Id,
                     x.Company.Name,
@@ -94,6 +100,8 @@ public sealed class CompanyDirectoryRepository(RecruitmentDbContext db)
                     new List<string>()
                 ))
                 .ToListAsync(ct);
+            var byId = details.ToDictionary(x => x.Id);
+            var items = pageIds.Where(byId.ContainsKey).Select(id => byId[id]).ToList();
             var ids = items.Select(x => x.Id).ToArray();
             if (ids.Length == 0)
                 return new([], total, search.Page, search.PageSize);

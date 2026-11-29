@@ -157,13 +157,19 @@ internal sealed class RecruitmentRepository(RecruitmentDbContext db, ICvDecorati
             }
 
             var total = await jobs.CountAsync(ct);
-            var items = await JobDetails(
-                    jobs.OrderByDescending(x => x.CreatedAt)
-                        .ThenBy(x => x.Id)
-                        .Skip((query.Page - 1) * query.PageSize)
-                        .Take(query.PageSize)
-                )
+            // Sort narrow keys first: sorting full descriptions can require a large SQL
+            // memory grant, especially when several homepage requests arrive together.
+            var ids = await jobs.OrderByDescending(x => x.CreatedAt)
+                .ThenBy(x => x.Id)
+                .Skip((query.Page - 1) * query.PageSize)
+                .Take(query.PageSize)
+                .Select(x => x.Id)
                 .ToListAsync(ct);
+            if (ids.Count == 0)
+                return new([], total, query.Page, query.PageSize);
+            var details = await JobDetails(jobs.Where(x => ids.Contains(x.Id))).ToListAsync(ct);
+            var byId = details.ToDictionary(x => x.Id);
+            var items = ids.Where(byId.ContainsKey).Select(id => byId[id]).ToList();
             return new(items, total, query.Page, query.PageSize);
         }
         catch (OperationCanceledException)
