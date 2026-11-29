@@ -63,3 +63,8 @@ public sealed class AdminIndustryInput
     [Required, StringLength(200)]
     public string Name { get; init; } = "";
 }
+public sealed class AdminPasswordInput
+{
+    [Required, StringLength(128, MinimumLength = 12)]
+    public string Password { get; init; } = "";
+}
